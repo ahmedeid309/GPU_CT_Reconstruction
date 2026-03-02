@@ -1,0 +1,253 @@
+// includes
+#include <stdio.h>
+
+#include <GL/glew.h>
+// Note: GL/glew.h must be included before other OpenGL files
+#include <GL/freeglut.h>
+#include <GL/glx.h>
+
+#include <CT/DataFiles.hpp>
+#include <Core/Assert.hpp>
+#include <Core/Image.hpp>
+#include <Core/Time.hpp>
+#include <OpenCL/Device.hpp>
+#include <OpenCL/Event.hpp>
+#include <OpenCL/Program.hpp>
+#include <OpenCL/cl-patched.hpp>
+
+#include <cmath>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+
+#include <boost/lexical_cast.hpp>
+
+#include <H5Cpp.h>
+#include <vector>
+#include <omp.h>
+
+#include "io/HDF5IO.hpp"
+
+/* --- OpenCL Variables --- */
+cl::Context context;
+cl::CommandQueue queue;
+// cl::Image3D image;
+
+
+// TODO remove: For debugging:
+void print_vector(const std::vector<float>& vec)
+{
+    for (float v : vec) {
+        std::cout << v << ", ";
+    }
+    std::cout << "\n\n";
+}
+
+int main() {
+
+    /* --- Load Data --- */
+    // CTProjectionData data = loadProjectionData("proj_shepplogan128.hdf5");
+    // CTProjectionData data = loadProjectionData("/lgrp/edu-2025-2-gpulab/Data/proj_shepplogan128.hdf5");
+    CTProjectionData data = loadProjectionData("/lgrp/edu-2025-2-gpulab/Data/proj_shepplogan512.hdf5");
+
+    std::size_t num_projs = data.num_projs;
+    std::size_t detector_width = data.detector_width;
+    std::size_t detector_height = data.detector_height;
+    
+    float SDD = data.SDD;
+    float SOD = data.SOD;
+    float pixelSize = data.pixelSize;
+    float voxelSize = data.voxelSize;
+    
+    int Volumen_num_xz = data.Volumen_num_xz;
+    int Volumen_num_y = data.Volumen_num_y;
+    
+    std::vector<float> angles = data.angles;
+    std::vector<float> projection = data.projection;
+
+    
+    /* --- OpenCL --- */
+    // --- Calculate some values
+    // Input
+    std::size_t countProjectionData = num_projs * detector_width * detector_height; // or projection.size()
+    std::size_t sizeProjectionData = sizeof(float) * countProjectionData; 
+    // Output
+    std::size_t countABuffer = detector_width * detector_height;
+    std::size_t sizeABuffer = countABuffer * sizeof(float);
+    std::size_t countVolumeData = Volumen_num_xz * Volumen_num_y * Volumen_num_xz;
+    std::size_t sizeVolumeData = countVolumeData * sizeof(float);
+    std::vector<float> h_A_ArrayData(countABuffer); // Allocate space for output data from GPU on the host
+    std::vector<float> h_volumeData(countVolumeData); // Allocate space for output data from GPU on the host
+
+    // DEBUGGING
+    std::vector<float> h_A_Array(countABuffer);
+    std::vector<float> h_projection_k1(countProjectionData);
+    std::vector<float> h_projection_k2(countProjectionData);
+    // Create a context
+    context = cl::Context(CL_DEVICE_TYPE_GPU);
+    
+    // Get a device of the context
+    cl::Device device = context.getInfo<CL_CONTEXT_DEVICES>()[0];
+    std::vector<cl::Device> devices;
+    devices.push_back(device);
+    OpenCL::printDeviceInfo(std::cout, device);
+    
+    // Create a command queue
+    queue = cl::CommandQueue(context, device, CL_QUEUE_PROFILING_ENABLE);
+    
+    // Load the source code
+    extern unsigned char CTSVolumeReconstruction_cl[];
+    extern unsigned int CTSVolumeReconstruction_cl_len;
+    cl::Program program(
+        context, std::string((const char*)CTSVolumeReconstruction_cl,
+        CTSVolumeReconstruction_cl_len));
+        // Compile the source code.
+        OpenCL::buildProgram(program, devices);
+        
+
+    // --- Allocate Buffer space for input and output data on the device
+    cl::Buffer d_A_Buffer(context, CL_MEM_READ_WRITE, sizeABuffer);
+    cl::Buffer d_ProjectionData(context, CL_MEM_READ_WRITE, sizeProjectionData);
+    cl::Buffer d_DerivativeProjectionData(context, CL_MEM_READ_WRITE, sizeProjectionData);
+    cl::Buffer d_volumeData(context,CL_MEM_READ_WRITE,sizeVolumeData);
+
+    // --- Create a kernel object
+    //TODO
+    cl::Kernel kernel_0(program, "Kernel_A_Array");
+    kernel_0.setArg(0,d_A_Buffer);
+    kernel_0.setArg(1,SDD);
+    kernel_0.setArg(2,pixelSize);
+    
+    cl::Kernel kernel_1(program, "Kernel_weight1");
+    kernel_1.setArg(0,d_ProjectionData);
+    kernel_1.setArg(1,d_A_Buffer);
+    kernel_1.setArg(2,SOD);
+    
+    cl::Kernel kernel_2(program, "Kernel_derivative");
+    kernel_2.setArg(0,d_ProjectionData);
+    kernel_2.setArg(1,d_DerivativeProjectionData);
+    kernel_2.setArg(2,pixelSize);
+
+    cl::Kernel kernel_3(program, "Kernel_weight2");
+    kernel_3.setArg(0,d_DerivativeProjectionData);
+    kernel_3.setArg(1,d_A_Buffer);
+
+    // Copy input data to device
+    //TODO
+    cl::Event copyProjToDev;
+    queue.enqueueWriteBuffer(d_ProjectionData, true, 0, sizeProjectionData, projection.data(), NULL, &copyProjToDev); // Copy Projection Data to Device
+    
+    // --- Execute Kernels
+    std::size_t wgSizeP = 1;
+    std::size_t wgSizeX = 32;
+    std::size_t wgSizeY = 10;
+    // kernel 0
+    cl::Event execution_k0;
+    std::size_t wgSizeX_k0 = wgSizeX; // width = (128) or (800) // TODO dynammically choose the wgSize
+    std::size_t wgSizeY_k0 = wgSizeY; // height = (128) or (500)
+    cl::NDRange global_dim_k0 = cl::NDRange(detector_width, detector_height);
+    cl::NDRange local_dim_k0 = cl::NDRange(wgSizeX_k0, wgSizeY_k0);
+    queue.enqueueNDRangeKernel(
+      kernel_0,
+      cl::NullRange,
+      global_dim_k0,
+      local_dim_k0,
+      NULL,
+      &execution_k0
+    );
+    // Kernel 1:
+    cl::Event execution_k1;
+    std::size_t wgSizeP_k1 = wgSizeP; // num_proj = (500) or (1000) must be divisible by wgSizeX
+    std::size_t wgSizeX_k1 = wgSizeX; // width = (128) or (800) // TODO dynammically choose the wgSize
+    std::size_t wgSizeY_k1 = wgSizeY; // height = (128) or (500)
+    cl::NDRange global_dim_k1 = cl::NDRange(num_projs, detector_width, detector_height);
+    cl::NDRange local_dim_k1 = cl::NDRange(wgSizeP_k1, wgSizeX_k1, wgSizeY_k1);
+    queue.enqueueNDRangeKernel(
+      kernel_1,
+      cl::NullRange,
+      global_dim_k1,
+      local_dim_k1,
+      NULL,
+      &execution_k1
+    );
+    // Kernel 2:
+    cl::Event execution_k2;
+    std::size_t wgSizeP_k2 = wgSizeP; // num_proj = (500) or (1000) must be divisible by wgSizeX
+    std::size_t wgSizeX_k2 = wgSizeX; // width = (128) or (800) // TODO dynammically choose the wgSize
+    std::size_t wgSizeY_k2 = wgSizeY; // height = (128) or (500)
+    cl::NDRange global_dim_k2 = cl::NDRange(num_projs, detector_width, detector_height);
+    cl::NDRange local_dim_k2 = cl::NDRange(wgSizeP_k2, wgSizeX_k2, wgSizeY_k2);
+    queue.enqueueNDRangeKernel(
+      kernel_2,
+      cl::NullRange,
+      global_dim_k2,
+      local_dim_k2,
+      NULL,
+      &execution_k2
+    );
+    // kernel 3
+    cl::Event execution_k3;
+    std::size_t wgSizeP_k3 = wgSizeP; // num_proj = (500) or (1000) must be divisible by wgSizeX
+    std::size_t wgSizeX_k3 = wgSizeX; // width = (128) or (800) // TODO dynammically choose the wgSize
+    std::size_t wgSizeY_k3 = wgSizeY; // height = (128) or (500)
+    cl::NDRange global_dim_k3 = cl::NDRange(num_projs, detector_width, detector_height);
+    cl::NDRange local_dim_k3 = cl::NDRange(wgSizeP_k2, wgSizeX_k3, wgSizeY_k3);
+    queue.enqueueNDRangeKernel(
+      kernel_3,
+      cl::NullRange,
+      global_dim_k3,
+      local_dim_k3,
+      NULL,
+      &execution_k3
+    );
+
+    queue.finish(); // wait for kernels to complete
+
+    // --- Copy Data to Host
+    cl::Event copyProjToHost;
+    queue.enqueueReadBuffer(d_ProjectionData, true, 0, sizeProjectionData, h_projection_k1.data(), NULL, &copyProjToHost); // Copy Projection Data to Device
+    queue.enqueueReadBuffer(d_DerivativeProjectionData, true, 0, sizeProjectionData, h_projection_k2.data(), NULL, &copyProjToHost); // Copy Projection Data to Device
+    
+    /* --- Time Calculation ---*/
+    Core::TimeSpan copyTime_0 = OpenCL::getElapsedTime(copyProjToDev);
+    Core::TimeSpan gpuTime_k0 = OpenCL::getElapsedTime(execution_k0);
+    Core::TimeSpan gpuTime_k1 = OpenCL::getElapsedTime(execution_k1);
+    Core::TimeSpan gpuTime_k2 = OpenCL::getElapsedTime(execution_k2);
+    Core::TimeSpan gpuTime_k3 = OpenCL::getElapsedTime(execution_k3);
+    std::string strTimeCopy0 = copyTime_0.toString();
+    std::string strTime0 = gpuTime_k0.toString();
+    std::string strTime1 = gpuTime_k1.toString();
+    std::string strTime2 = gpuTime_k2.toString();
+    std::string strTime3 = gpuTime_k3.toString();
+    // Remove the trailing 's'
+    if (!strTimeCopy0.empty() && strTimeCopy0.back() == 's')
+        strTimeCopy0.pop_back();  // removes last character
+    if (!strTime0.empty() && strTime0.back() == 's')
+        strTime0.pop_back();  // removes last character
+    if (!strTime1.empty() && strTime1.back() == 's')
+        strTime1.pop_back();  // removes last character
+    if (!strTime2.empty() && strTime2.back() == 's')
+        strTime2.pop_back();  // removes last character
+    if (!strTime3.empty() && strTime3.back() == 's')
+        strTime3.pop_back();  // removes last character
+    // Convert to float
+    float copyTimeSec0 = std::stof(strTimeCopy0);
+    float timeSec0 = std::stof(strTime0);
+    float timeSec1 = std::stof(strTime1);
+    float timeSec2 = std::stof(strTime2);
+    float timeSec3 = std::stof(strTime3);
+    // Convert to milliseconds
+    float copyTimeMs0 = copyTimeSec0 * 1000.0f;
+    float timeMs0 = timeSec0 * 1000.0f;
+    float timeMs1 = timeSec1 * 1000.0f;
+    float timeMs2 = timeSec2 * 1000.0f;
+    float timeMs3 = timeSec3 * 1000.0f;
+    std::cout << "Projection memory copy to Deivce: " << copyTimeMs0 <<  " ms" << std::endl ;
+    std::cout << "GPU Time K0 w/o memory copy: " << timeMs0 <<  " ms" << std::endl ;
+    std::cout << "GPU Time K1 w/o memory copy: " << timeMs1 <<  " ms" << std::endl ;
+    std::cout << "GPU Time K2 w/o memory copy: " << timeMs2 <<  " ms" << std::endl ;
+    std::cout << "GPU Time K3 w/o memory copy: " << timeMs3 <<  " ms" << std::endl ;
+
+    return 0;
+}
