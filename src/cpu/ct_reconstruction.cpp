@@ -7,6 +7,8 @@
 #include <complex>
 
 using namespace H5;
+#include <chrono>
+#include <iostream>
 
 constexpr float PI = 3.14159265358979323846f;
 
@@ -311,14 +313,21 @@ public:
 };
 
 int main() {
-    std::string path = "Data/proj_shepplogan128.hdf5";
+    std::string path = "/lgrp/edu-2025-2-gpulab/Data/proj_shepplogan128.hdf5";
     CBParameters params = HDF5Manager::loadParameters(path);
     auto projections = HDF5Manager::loadProjections(path, params);
     
+    auto start_time_total = std::chrono::high_resolution_clock::now();
+
+    auto start_pre = std::chrono::high_resolution_clock::now();
     Preprocessing::applyWeight1AndDerivAndWeight2(projections, params);
+    auto end_pre = std::chrono::high_resolution_clock::now();
     
+    auto start_bp = std::chrono::high_resolution_clock::now();
     auto volume = Backprojector::reconstruct(projections, params);
+    auto end_bp = std::chrono::high_resolution_clock::now();
     
+    auto start_post = std::chrono::high_resolution_clock::now();
     // Python scaling: first multiply by -pi/N
     float scale1 = -PI / params.num_projs;
     #pragma omp parallel for
@@ -335,7 +344,20 @@ int main() {
     for (size_t i = 0; i < volume.size(); i++) {
         volume[i] *= scale2;
     }
+    auto end_post = std::chrono::high_resolution_clock::now();
     
+    auto end_time_total = std::chrono::high_resolution_clock::now();
+    
+    std::chrono::duration<double, std::milli> dur_pre = end_pre - start_pre;
+    std::chrono::duration<double, std::milli> dur_bp = end_bp - start_bp;
+    std::chrono::duration<double, std::milli> dur_post = end_post - start_post;
+    std::chrono::duration<double, std::milli> dur_total = end_time_total - start_time_total;
+    
+    std::cout << "CPU Time Preprocessing: " << dur_pre.count() << " ms\n";
+    std::cout << "CPU Time Backprojection: " << dur_bp.count() << " ms\n";
+    std::cout << "CPU Time Post-processing (DHT+Scale): " << dur_post.count() << " ms\n";
+    std::cout << "Total CPU Execution Time: " << dur_total.count() << " ms" << std::endl;
+
     HDF5Manager::saveVolume("cpu_output.hdf5", volume, params);
     return 0;
 }

@@ -46,8 +46,3 @@ executable('CTSVolumeReconstruction',
     ],
 )
 
-configure_file(
-    input: 'proj_shepplogan128.hdf5',
-    output: 'proj_shepplogan128.hdf5',
-    copy: true,
-)

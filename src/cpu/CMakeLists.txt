@@ -65,7 +65,7 @@ endif()
 
 # Main executable
 add_executable(ct_reconstruction 
-    src/ct_reconstruction.cpp
+    ct_reconstruction.cpp
 )
 
 # Link libraries

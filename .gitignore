@@ -1,0 +1,9 @@
+*.hdf5
+*.png
+*.docx
+__pycache__/
+build/
+builddir/
+cpu_output.hdf5
+gpu_output.hdf5
+python_output.hdf5
